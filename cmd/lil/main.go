@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -594,6 +595,208 @@ func renderCommand(ctx context.Context, args []string) error {
 	return nil
 }
 
+// resolvePlanProfile resolves a model for read-only pre-download planning.
+// It checks a local catalog directory when --models-config is set, otherwise
+// checks the Hub catalog first and falls back to resolving any public
+// owner/repo directly from Hugging Face metadata (config.json + shard sizes,
+// zero weight downloads).
+func resolvePlanProfile(ctx context.Context, model, modelsConfig, revision string) (launcher.ModelProfile, error) {
+	if modelsConfig != "" {
+		loaded, err := loadDirectoryCatalog(modelsConfig)
+		if err != nil {
+			return launcher.ModelProfile{}, err
+		}
+		return loaded.model(model)
+	}
+	client, err := hfhub.DefaultClient(modelRepositoryOwner)
+	if err != nil {
+		return launcher.ModelProfile{}, err
+	}
+	isRepoID := strings.Contains(model, "/")
+	if revision == "" {
+		if families, famErr := embeddedModelFamilies(); famErr == nil {
+			if repository, catErr := resolveCatalogRepository(ctx, client); catErr == nil {
+				name := launchName(model)
+				entries := repository.CatalogEntries()
+				if slices.Contains(entries, name) {
+					kind, kindErr := hubEntryKind(ctx, client, repository, name)
+					if kindErr != nil {
+						return launcher.ModelProfile{}, kindErr
+					}
+					if kind == "draft" {
+						return launcher.ModelProfile{}, fmt.Errorf("%s is a draft checkpoint and cannot be planned as a serving model", name)
+					}
+					profile, entryErr := hubModelEntry(ctx, client, families, repository, name)
+					if entryErr != nil {
+						return launcher.ModelProfile{}, entryErr
+					}
+					if !isRepoID || profile.Model == model {
+						return profile, nil
+					}
+				} else if !isRepoID {
+					return launcher.ModelProfile{}, fmt.Errorf(
+						"unknown model %q; %s lists: %s (or pass an owner/repo Hugging Face model ID)",
+						model, repository.ID, strings.Join(entries, ", "),
+					)
+				}
+			} else if !isRepoID {
+				return launcher.ModelProfile{}, catErr
+			}
+		}
+	}
+	if !isRepoID {
+		return launcher.ModelProfile{}, fmt.Errorf("unknown model %q; pass a catalog model name or an owner/repo Hugging Face model ID", model)
+	}
+	upstream, err := client.ResolveAt(ctx, model, revision)
+	if err != nil {
+		return launcher.ModelProfile{}, err
+	}
+	facts, err := hubFacts(ctx, client, upstream)
+	if err != nil {
+		return launcher.ModelProfile{}, err
+	}
+	defaultKVDType := "fp8"
+	if facts.KVGeometry != nil && facts.KVGeometry.KVBytesPerTokenNative != nil {
+		defaultKVDType = "auto"
+	}
+	return launcher.ModelProfile{
+		Name:        launchName(model),
+		Description: "Pre-download fit plan from Hugging Face checkpoint metadata",
+		Model:       upstream.ID,
+		Revision:    revision,
+		Precision:   launcher.PrecisionPolicy{DType: "bfloat16"},
+		Cache:       launcher.CachePolicy{KVCacheDType: defaultKVDType},
+		Speculators: launcher.SpeculatorPolicy{Default: "none"},
+		Facts:       facts,
+	}, nil
+}
+
+type planFlags struct {
+	config               string
+	topology             string
+	modelsConfig         string
+	revision             string
+	modelPath            string
+	tp                   int
+	dcp                  int
+	kvCacheDType         string
+	kvDType              string
+	gpuMemoryUtilization float64
+	kvCacheMemoryBytes   string
+	maxModelLen          string
+	maxNumSeqs           int
+	speculator           string
+	speculativeTokens    int
+	pleCPUOffload        bool
+	noPLECPUOffload      bool
+	jsonOutput           bool
+}
+
+func planCommand(ctx context.Context, args []string) (bool, error) {
+	fs := pflag.NewFlagSet("plan", pflag.ContinueOnError)
+	fs.SetInterspersed(true)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: lil plan MODEL [options]")
+		fs.PrintDefaults()
+	}
+	var values planFlags
+	fs.StringVar(&values.config, "config", "", "discovered topology name or YAML path")
+	fs.StringVar(&values.topology, "topology", "", "alias for --config (discovered topology name or YAML path)")
+	fs.StringVar(&values.modelsConfig, "models-config", "", "local catalog directory of <model>/lil.yaml entries")
+	fs.StringVar(&values.revision, "revision", "", "40-character Hugging Face commit SHA when planning an owner/repo directly")
+	fs.StringVar(&values.modelPath, "model-path", "", "optional local checkpoint path")
+	fs.IntVar(&values.tp, "tp", 0, "evaluate a specific tensor parallel size (default: sweep supported TP sizes)")
+	fs.IntVar(&values.dcp, "dcp", 1, "decode context parallel size")
+	fs.StringVar(&values.kvCacheDType, "kv-cache-dtype", "", "KV cache dtype (fp8, bfloat16, auto, native)")
+	fs.StringVar(&values.kvDType, "kv-dtype", "", "alias for --kv-cache-dtype")
+	fs.Float64Var(&values.gpuMemoryUtilization, "gpu-memory-utilization", 0, "vLLM GPU memory utilization")
+	fs.StringVar(&values.kvCacheMemoryBytes, "kv-cache-memory-bytes", "", "explicit KV allocation or auto")
+	fs.StringVar(&values.maxModelLen, "max-model-len", "", "maximum model length")
+	fs.IntVar(&values.maxNumSeqs, "max-num-seqs", 0, "maximum concurrent sequences per replica")
+	fs.StringVar(&values.speculator, "speculator", "", "mtp, dflash, dspark, or none")
+	fs.IntVar(&values.speculativeTokens, "speculative-tokens", 0, "speculative token count")
+	fs.BoolVar(&values.pleCPUOffload, "ple-cpu-offload", false, "enable mapped-host PLE")
+	fs.BoolVar(&values.noPLECPUOffload, "no-ple-cpu-offload", false, "disable mapped-host PLE")
+	fs.BoolVar(&values.jsonOutput, "json", false, "emit structured JSON fit plan")
+
+	if err := fs.Parse(args); err != nil {
+		return false, err
+	}
+	if fs.NArg() != 1 {
+		return false, fmt.Errorf("plan requires exactly one MODEL")
+	}
+	if fs.Changed("config") && fs.Changed("topology") && values.config != values.topology {
+		return false, fmt.Errorf("--config and --topology must not conflict")
+	}
+	topologySelection := values.config
+	if topologySelection == "" {
+		topologySelection = values.topology
+	}
+	if fs.Changed("kv-cache-dtype") && fs.Changed("kv-dtype") && values.kvCacheDType != values.kvDType {
+		return false, fmt.Errorf("--kv-cache-dtype and --kv-dtype must not conflict")
+	}
+	var kvDType *string
+	if fs.Changed("kv-cache-dtype") {
+		kvDType = &values.kvCacheDType
+	} else if fs.Changed("kv-dtype") {
+		kvDType = &values.kvDType
+	}
+	if fs.Changed("ple-cpu-offload") && fs.Changed("no-ple-cpu-offload") {
+		return false, fmt.Errorf("--ple-cpu-offload and --no-ple-cpu-offload are mutually exclusive")
+	}
+	var pleOffload *bool
+	if fs.Changed("ple-cpu-offload") {
+		enabled := true
+		pleOffload = &enabled
+	} else if fs.Changed("no-ple-cpu-offload") {
+		enabled := false
+		pleOffload = &enabled
+	}
+
+	profile, err := resolvePlanProfile(ctx, fs.Arg(0), values.modelsConfig, values.revision)
+	if err != nil {
+		return false, err
+	}
+	topology, err := loadTopology(topologySelection)
+	if err != nil {
+		return false, err
+	}
+
+	options := launcher.LaunchOptions{
+		TPSize:               pointerIfChanged(fs, "tp", values.tp),
+		ModelPath:            pointerIfChanged(fs, "model-path", values.modelPath),
+		GPUMemoryUtilization: pointerIfChanged(fs, "gpu-memory-utilization", values.gpuMemoryUtilization),
+		KVCacheMemoryBytes:   pointerIfChanged(fs, "kv-cache-memory-bytes", values.kvCacheMemoryBytes),
+		KVCacheDType:         kvDType,
+		MaxModelLen:          pointerIfChanged(fs, "max-model-len", values.maxModelLen),
+		MaxNumSeqs:           pointerIfChanged(fs, "max-num-seqs", values.maxNumSeqs),
+		DCPSize:              values.dcp,
+		Speculator:           pointerIfChanged(fs, "speculator", values.speculator),
+		SpeculativeTokens:    pointerIfChanged(fs, "speculative-tokens", values.speculativeTokens),
+		PLECPUOffload:        pleOffload,
+		B12XPolicyMode:       "auto",
+		AdaptiveWindow:       32,
+	}
+
+	plan, err := launcher.PlanFit(profile, topology, options)
+	if err != nil {
+		return false, err
+	}
+	if values.jsonOutput {
+		encoded, err := json.MarshalIndent(plan, "", "  ")
+		if err != nil {
+			return false, err
+		}
+		fmt.Println(string(encoded))
+	} else {
+		if err := printFitPlan(plan); err != nil {
+			return false, err
+		}
+	}
+	return plan.Fits, nil
+}
+
 func checkCommand(ctx context.Context, args []string) (bool, error) {
 	fs := newFlagSet("check")
 	var values launchFlags
@@ -811,6 +1014,7 @@ Commands:
   edit      Edit a model manifest locally or in the Hugging Face catalog.
   skill     Print agent instructions for adding model definitions.
   import    Import local model files into the Hugging Face cache using hardlinks.
+  plan      Estimate pre-download fit, KV cache, and context without downloading weights.
   render    Render the resolved environment and command without executing it.
   check     Run read-only launch preflight checks.
   run       Run preflight checks, then execute the launch.
@@ -853,6 +1057,18 @@ func execute(ctx context.Context, args []string) (int, error) {
 		return commandErrorStatus(skillCommand(args[1:]))
 	case "import":
 		return commandErrorStatus(importCommand(ctx, args[1:]))
+	case "plan":
+		fits, err := planCommand(ctx, args[1:])
+		if errors.Is(err, pflag.ErrHelp) {
+			return 0, nil
+		}
+		if err != nil {
+			return 2, err
+		}
+		if !fits {
+			return 1, nil
+		}
+		return 0, nil
 	case "render":
 		return commandErrorStatus(renderCommand(ctx, args[1:]))
 	case "check":

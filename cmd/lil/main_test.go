@@ -4,8 +4,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +16,8 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/local-inference-lab/lil/internal/launcher"
 )
 
 func configureTestTopologies(t *testing.T) string {
@@ -276,5 +280,170 @@ func TestDFlashLaunchValidatesTheDraftEntry(t *testing.T) {
 	profile.Speculators.DFlash.Subfolder = "dflash"
 	if err := loaded.draftFor(profile); err != nil {
 		t.Fatalf("target-resident draft: %v", err)
+	}
+}
+
+func captureStdout(t *testing.T, fn func() (int, error)) (int, error, string) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	status, execErr := fn()
+	_ = w.Close()
+	os.Stdout = orig
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	_ = r.Close()
+	return status, execErr, buf.String()
+}
+
+func TestPlanCommandJSONAndTableWithoutHostChecks(t *testing.T) {
+	configureTestTopologies(t)
+
+	// JSON output on local-test (note: local.yaml points to /home/luke/... which does NOT exist on disk,
+	// confirming `lil plan` never invokes RunChecks!).
+	status, err, out := captureStdout(t, func() (int, error) {
+		return execute(context.Background(), []string{
+			"plan",
+			"Qwen3.8-Flash-Next-NVFP4",
+			"--models-config", testModelsConfig(),
+			"--topology", "local-test",
+			"--json",
+		})
+	})
+	if status != 0 || err != nil {
+		t.Fatalf("lil plan --json: status=%d err=%v out=%s", status, err, out)
+	}
+	var plan launcher.FitPlan
+	if err := json.Unmarshal([]byte(out), &plan); err != nil {
+		t.Fatalf("invalid JSON output: %v\n%s", err, out)
+	}
+	if !plan.Fits || !plan.EstimateIsAdvisory || plan.Confidence != "advisory_vllm" {
+		t.Fatalf("unexpected plan flags: fits=%v advisory=%v conf=%q", plan.Fits, plan.EstimateIsAdvisory, plan.Confidence)
+	}
+	if plan.KVBytesPerTokenPerRank <= 0 || plan.KVPageBytes <= 0 || plan.MaxKVTokensTotal <= 0 || plan.DownloadBytes <= 0 {
+		t.Fatalf("expected positive KV & download fields, got %+v", plan)
+	}
+	if len(plan.ContextAtConcurrency) != 3 {
+		t.Fatalf("expected C=1,4,8 estimates, got %+v", plan.ContextAtConcurrency)
+	}
+
+	// Verify --kv-dtype fp8 vs bfloat16 halves KV bytes/tok per rank.
+	statusBF16, errBF16, outBF16 := captureStdout(t, func() (int, error) {
+		return execute(context.Background(), []string{
+			"plan",
+			"Qwen3.8-Flash-Next-NVFP4",
+			"--models-config", testModelsConfig(),
+			"--topology", "local-test",
+			"--tp", "2",
+			"--kv-dtype", "bfloat16",
+			"--json",
+		})
+	})
+	statusFP8, errFP8, outFP8 := captureStdout(t, func() (int, error) {
+		return execute(context.Background(), []string{
+			"plan",
+			"Qwen3.8-Flash-Next-NVFP4",
+			"--models-config", testModelsConfig(),
+			"--topology", "local-test",
+			"--tp", "2",
+			"--kv-dtype", "fp8",
+			"--json",
+		})
+	})
+	if statusBF16 != 0 || errBF16 != nil || statusFP8 != 0 || errFP8 != nil {
+		t.Fatalf("kv-dtype runs failed: bf16=(%d,%v) fp8=(%d,%v)", statusBF16, errBF16, statusFP8, errFP8)
+	}
+	var planBF16, planFP8 launcher.FitPlan
+	_ = json.Unmarshal([]byte(outBF16), &planBF16)
+	_ = json.Unmarshal([]byte(outFP8), &planFP8)
+	if planBF16.KVBytesPerTokenPerRank != 2*planFP8.KVBytesPerTokenPerRank {
+		t.Fatalf("expected bf16 B/tok (%.1f) == 2 * fp8 B/tok (%.1f)",
+			planBF16.KVBytesPerTokenPerRank, planFP8.KVBytesPerTokenPerRank)
+	}
+
+	// Human-readable table output.
+	statusTbl, errTbl, outTbl := captureStdout(t, func() (int, error) {
+		return execute(context.Background(), []string{
+			"plan",
+			"Qwen3.8-Flash-Next-NVFP4",
+			"--models-config", testModelsConfig(),
+			"--config", "local-test",
+		})
+	})
+	if statusTbl != 0 || errTbl != nil {
+		t.Fatalf("lil plan table: status=%d err=%v", statusTbl, errTbl)
+	}
+	plain := ansi.Strip(outTbl)
+	for _, want := range []string{"Fit Plan", "FIT", "WTS/RANK", "SAFE_KV", "KV B/TOK", "C=1", "C=4", "C=8", "estimate_is_advisory=true"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("plan table missing %q:\n%s", want, plain)
+		}
+	}
+}
+
+func TestPlanCommandNoFitReturnsStatusOneWithValidJSON(t *testing.T) {
+	dir := configureTestTopologies(t)
+	tightYAML := `schema_version: 1
+kind: local
+name: tight-24g
+host: 0.0.0.0
+port: 8000
+gpu_memory_utilization: 0.90
+default_tp: fit
+device_memory_bytes: 25769803776
+repo_root: /nonexistent/vllm
+python: /nonexistent/python
+b12x_root: /nonexistent/b12x
+cuda_home: /nonexistent/cuda
+cute_dsl_arch: sm_120a
+device_pools:
+  - [0]
+environment: {}
+`
+	tightPath := filepath.Join(dir, "tight-24g.yaml")
+	if err := os.WriteFile(tightPath, []byte(tightYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	status, err, out := captureStdout(t, func() (int, error) {
+		return execute(context.Background(), []string{
+			"plan",
+			"GLM-5.3-Flash-NVFP4",
+			"--models-config", testModelsConfig(),
+			"--topology", tightPath,
+			"--json",
+		})
+	})
+	if status != 1 || err != nil {
+		t.Fatalf("expected status=1 err=nil on no-fit, got status=%d err=%v", status, err)
+	}
+	var plan launcher.FitPlan
+	if err := json.Unmarshal([]byte(out), &plan); err != nil {
+		t.Fatalf("invalid no-fit JSON: %v\n%s", err, out)
+	}
+	if plan.Fits || !plan.EstimateIsAdvisory || len(plan.Reasons) == 0 {
+		t.Fatalf("unexpected no-fit plan: %+v", plan)
+	}
+}
+
+func TestPlanCommandFlagValidationAndHelp(t *testing.T) {
+	configureTestTopologies(t)
+	if status, err := execute(context.Background(), []string{"plan", "--help"}); status != 0 || err != nil {
+		t.Fatalf("plan --help: status=%d err=%v", status, err)
+	}
+	for _, args := range [][]string{
+		{"plan"},
+		{"plan", "A", "B"},
+		{"plan", "Qwen3.8-Flash-Next-NVFP4", "--models-config", testModelsConfig(), "--config", "local-test", "--topology", "spark-test"},
+		{"plan", "Qwen3.8-Flash-Next-NVFP4", "--models-config", testModelsConfig(), "--kv-dtype", "fp8", "--kv-cache-dtype", "bfloat16"},
+		{"plan", "Qwen3.8-Flash-Next-NVFP4", "--models-config", testModelsConfig(), "--ple-cpu-offload", "--no-ple-cpu-offload"},
+	} {
+		if status, err := execute(context.Background(), args); status != 2 || err == nil {
+			t.Errorf("%v: expected status=2 err!=nil, got status=%d err=%v", args, status, err)
+		}
 	}
 }

@@ -211,3 +211,120 @@ func printClusterStatus(target launcher.SparkTarget, statuses []launcher.SparkNo
 		headingStyle.Render(heading)+"\n\n"+strings.Join(cards, "\n\n")+"\n",
 	)
 }
+
+func formatTokens(tokens int) string {
+	if tokens <= 0 {
+		return "-"
+	}
+	if tokens >= 1024*1024 {
+		return fmt.Sprintf("%.1fM", float64(tokens)/(1024*1024))
+	}
+	if tokens >= 1024 {
+		return fmt.Sprintf("%dk", tokens/1024)
+	}
+	return fmt.Sprintf("%d", tokens)
+}
+
+func formatBytesCompact(bytes int64) string {
+	switch {
+	case bytes >= 1<<30:
+		return fmt.Sprintf("%.2f GiB", float64(bytes)/float64(int64(1)<<30))
+	case bytes >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(bytes)/float64(int64(1)<<20))
+	case bytes >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(bytes)/float64(int64(1)<<10))
+	default:
+		return fmt.Sprintf("%d B", bytes)
+	}
+}
+
+func renderFitPlan(plan launcher.FitPlan) string {
+	var b strings.Builder
+
+	verdict := "FIT"
+	if !plan.Fits {
+		verdict = "NO-FIT"
+	}
+	heading := fmt.Sprintf("Fit Plan  ·  %s  ·  %s (advisory)", plan.Model, verdict)
+	b.WriteString(headingStyle.Render(heading))
+	b.WriteString("\n\n")
+
+	memKind := "discrete"
+	if plan.UnifiedMemory {
+		memKind = "unified"
+	}
+	topoLine := fmt.Sprintf("%s (%s, %s, TP 1-%d, %s/rank, %s)",
+		plan.Topology, plan.TopologyKind, plan.CuteDSLArch, plan.MaxTP,
+		formatGiB(plan.DeviceMemoryBytes), memKind)
+	if plan.HostRAMBytes > 0 {
+		topoLine += fmt.Sprintf(", host RAM %s", formatGiB(plan.HostRAMBytes))
+	}
+
+	b.WriteString(fmt.Sprintf("  Repository:  %s (%s)\n", plan.Repository, plan.Source))
+	b.WriteString(fmt.Sprintf("  Topology:    %s\n", topoLine))
+	b.WriteString(fmt.Sprintf("  Download:    %s\n", formatGiB(plan.DownloadBytes)))
+	if g := plan.KVGeometry; g != nil {
+		b.WriteString(fmt.Sprintf("  Geometry:    %s  ·  %dL (full=%d, swa=%d, linear=%d)  ·  q=%d kv=%d hd=%d  ·  max_pos=%s\n",
+			g.Mechanism, g.NumHiddenLayers, g.FullKVLayers, g.SWAKVLayers, g.LinearOrSSMLayers,
+			g.NumAttentionHeads, g.NumKeyValueHeads, g.HeadDim, formatTokens(g.MaxPositionEmbeddings)))
+		if g.State.OffloadableTableBytes > 0 {
+			b.WriteString(fmt.Sprintf("  Offloadable: %s (%s)\n", formatGiB(g.State.OffloadableTableBytes), g.State.OffloadableTableLabel))
+		}
+	}
+	b.WriteString("\n")
+
+	if len(plan.Deployments) > 0 {
+		b.WriteString(fmt.Sprintf("  %-4s %-6s %-11s %-11s %-10s %-10s %-7s %-7s %-7s %-12s %s\n",
+			"TP", "FIT", "WTS/RANK", "SAFE_KV", "KV B/TOK", "PAGE", "C=1", "C=4", "C=8", "DTYPE", "OFFLOAD"))
+		b.WriteString("  " + strings.Repeat("-", 104) + "\n")
+		for _, dep := range plan.Deployments {
+			fitMark := "no"
+			if dep.Fits {
+				fitMark = "yes"
+			}
+			c1, c4, c8 := "-", "-", "-"
+			for _, est := range dep.ContextAtConcurrency {
+				switch est.Concurrency {
+				case 1:
+					c1 = formatTokens(est.MaxContextTokens)
+				case 4:
+					c4 = formatTokens(est.MaxContextTokens)
+				case 8:
+					c8 = formatTokens(est.MaxContextTokens)
+				}
+			}
+			kvBPT := fmt.Sprintf("%.0f", dep.KVBytesPerTokenPerRank)
+			if dep.KVBytesPerTokenPerRank != float64(int64(dep.KVBytesPerTokenPerRank)) {
+				kvBPT = fmt.Sprintf("%.1f", dep.KVBytesPerTokenPerRank)
+			}
+			b.WriteString(fmt.Sprintf("  %-4d %-6s %-11s %-11s %-10s %-10s %-7s %-7s %-7s %-12s %s\n",
+				dep.TPSize, fitMark,
+				formatGiB(dep.ShardedWeightBytesPerRank),
+				formatGiB(dep.EstimatedSafeKVBytesPerRank),
+				kvBPT,
+				formatBytesCompact(dep.KVPageBytes),
+				c1, c4, c8,
+				dep.KVCacheDType,
+				dep.OffloadTier,
+			))
+		}
+		b.WriteString("\n")
+	}
+
+	if plan.RecommendedRun != "" {
+		b.WriteString(fmt.Sprintf("  Recommended: %s\n", plan.RecommendedRun))
+	}
+	for _, reason := range plan.Reasons {
+		b.WriteString(fmt.Sprintf("  Reason:      %s\n", reason))
+	}
+	for _, warning := range plan.Warnings {
+		b.WriteString(fmt.Sprintf("  Warning:     %s\n", warning))
+	}
+	b.WriteString("  Note:        Advisory vLLM pre-download estimate (estimate_is_advisory=true); vLLM profiles runtime peak at startup.\n")
+	return b.String()
+}
+
+func printFitPlan(plan launcher.FitPlan) error {
+	_, err := lipgloss.Fprint(os.Stdout, renderFitPlan(plan))
+	return err
+}

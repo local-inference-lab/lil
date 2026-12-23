@@ -234,7 +234,485 @@ func FactsFromConfig(config map[string]any, weightBytes int64, weightBytesSource
 	return &CheckpointFacts{
 		Source: source, Architectures: architectures, AttentionHeads: int(heads),
 		WeightBytes: weightBytes, WeightBytesSource: weightBytesSource, Config: config,
+		KVGeometry: ExtractKVGeometry(config),
 	}, nil
+}
+
+func configIntOr(mapping map[string]any, key string, fallback int) int {
+	if value, ok := jsonInteger(mapping[key]); ok {
+		return int(value)
+	}
+	return fallback
+}
+
+func configInt64Or(mapping map[string]any, key string, fallback int64) int64 {
+	if value, ok := jsonInteger(mapping[key]); ok {
+		return value
+	}
+	return fallback
+}
+
+func configStringOr(mapping map[string]any, key, fallback string) string {
+	if value, ok := mapping[key].(string); ok && value != "" {
+		return value
+	}
+	return fallback
+}
+
+func configBoolOr(mapping map[string]any, key string, fallback bool) bool {
+	if value, ok := mapping[key].(bool); ok {
+		return value
+	}
+	return fallback
+}
+
+func configIntSlice(value any) []int {
+	raw, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]int, 0, len(raw))
+	for _, item := range raw {
+		if n, ok := jsonInteger(item); ok {
+			out = append(out, int(n))
+		}
+	}
+	return out
+}
+
+func configInt64Slice(value any) []int64 {
+	raw, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]int64, 0, len(raw))
+	for _, item := range raw {
+		if n, ok := jsonInteger(item); ok {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func configStringSlice(value any) []string {
+	raw, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func hasKey(mapping map[string]any, key string) bool {
+	if mapping == nil {
+		return false
+	}
+	value, ok := mapping[key]
+	return ok && value != nil
+}
+
+func countExperts(tc, root map[string]any) int {
+	for _, key := range []string{"num_experts", "n_routed_experts", "num_local_experts"} {
+		if n := configIntOr(tc, key, 0); n > 0 {
+			return n
+		}
+		if n := configIntOr(root, key, 0); n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func hasVisionConfig(tc, root map[string]any) bool {
+	if hasKey(root, "vision_config") || hasKey(tc, "vision_config") {
+		return true
+	}
+	for _, raw := range configStringSlice(root["architectures"]) {
+		lower := strings.ToLower(raw)
+		if strings.Contains(lower, "conditionalgeneration") || strings.Contains(lower, "vision") || strings.Contains(lower, "vl") {
+			return true
+		}
+	}
+	return false
+}
+
+func isSlidingLayerType(layerType string) bool {
+	return layerType == "sliding_attention" || layerType == "sliding_window" || layerType == "local_attention"
+}
+
+func isFullLayerType(layerType string) bool {
+	return layerType == "full_attention" || layerType == "global_attention"
+}
+
+func hasSlidingLayerType(layerTypes []string) bool {
+	for _, lt := range layerTypes {
+		if isSlidingLayerType(lt) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLinearLayerType(layerTypes []string) bool {
+	for _, lt := range layerTypes {
+		if strings.Contains(lt, "linear") {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractKVGeometry parses attention, KV-cache, recurrent/SWA state, and
+// config-derived offloadable table geometry strictly from checkpoint config.json.
+func ExtractKVGeometry(config map[string]any) *KVGeometry {
+	if config == nil {
+		return nil
+	}
+	tc := modelConfig(config)
+	modelType := configStringOr(tc, "model_type", configStringOr(config, "model_type", "unknown"))
+	numLayers := configIntOr(tc, "num_hidden_layers", 0)
+	qHeads := configIntOr(tc, "num_attention_heads", 0)
+	kvHeads := configIntOr(tc, "num_key_value_heads", qHeads)
+	if kvHeads <= 0 {
+		kvHeads = qHeads
+	}
+	hiddenSize := configIntOr(tc, "hidden_size", 0)
+	headDim := configIntOr(tc, "head_dim", 0)
+	if headDim <= 0 && qHeads > 0 && hiddenSize > 0 {
+		headDim = hiddenSize / qHeads
+	}
+	maxPos := configIntOr(tc, "max_position_embeddings", 0)
+	numExperts := countExperts(tc, config)
+	hasVision := hasVisionConfig(tc, config)
+
+	g := &KVGeometry{
+		ModelType:             modelType,
+		Mechanism:             "GQA",
+		NumHiddenLayers:       numLayers,
+		NumAttentionHeads:     qHeads,
+		NumKeyValueHeads:      kvHeads,
+		HeadDim:               headDim,
+		HiddenSize:            hiddenSize,
+		MaxPositionEmbeddings: maxPos,
+		KVHeadsShardable:      true,
+		NumExperts:            numExperts,
+		HasVision:             hasVision,
+	}
+
+	// 1. DeepSeek-V4.1-Flash / DeepSeek-V4 (shared/compressed KV + indexer + SWA + Engram)
+	if modelType == "deepseek_v41_text" || hasKey(tc, "kv_source_layer_ids") ||
+		modelType == "deepseek_v4" || hasKey(tc, "compress_ratios") {
+		g.Mechanism = "Shared-MLA/MQA + Indexer + SWA"
+		g.KVHeadsShardable = false
+		kvSrc := configIntSlice(tc["kv_source_layer_ids"])
+		compress := configIntSlice(tc["compress_ratios"])
+		indexHD := configIntOr(tc, "index_head_dim", 128)
+		qkRope := configIntOr(tc, "qk_rope_head_dim", 64)
+		g.SlidingWindow = configIntOr(tc, "sliding_window", 128)
+		g.MTPLayers = configIntOr(tc, "num_nextn_predict_layers", 0)
+
+		var effLayers float64
+		if len(kvSrc) > 0 {
+			g.FullKVLayers = len(kvSrc)
+			g.SWAKVLayers = max(0, numLayers-len(kvSrc))
+			for _, lid := range kvSrc {
+				ratio := 1
+				if lid >= 0 && lid < len(compress) && compress[lid] > 0 {
+					ratio = compress[lid]
+				}
+				effLayers += 1.0 / float64(ratio)
+			}
+			g.Notes = append(g.Notes, fmt.Sprintf("%d shared KV source layers, eff_layers=%.2f after compress_ratios", len(kvSrc), effLayers))
+		} else {
+			for i := 0; i < numLayers && i < len(compress); i++ {
+				if compress[i] > 0 {
+					effLayers += 1.0 / float64(compress[i])
+					g.FullKVLayers++
+				}
+			}
+			g.SWAKVLayers = max(0, numLayers-g.FullKVLayers)
+			g.Notes = append(g.Notes, fmt.Sprintf("%d compressed KV layers, eff_layers=%.2f after compress_ratios", g.FullKVLayers, effLayers))
+		}
+
+		// Native block-16 NVFP4 latent (0.5B + 1/16B scale) + FP4 indexer (0.5B + 4B scale)
+		nativeLatent := float64(headDim)*0.5 + float64(headDim)/16.0
+		nativeIndex := float64(indexHD)*0.5 + 4.0
+		nativeBPT := effLayers * (nativeLatent + nativeIndex)
+		g.KVBytesPerTokenNative = &nativeBPT
+		g.NativeKVLabel = "NVFP4-latent+FP4-index (native)"
+		g.KVBytesPerTokenFP8TP1 = effLayers * (float64(headDim+qkRope)*1.0 + float64(indexHD)*1.0)
+		g.KVBytesPerTokenBF16TP1 = effLayers * (float64(headDim+qkRope)*2.0 + float64(indexHD)*1.0)
+
+		// Config-only Engram table sizing (no 7+ MB safetensors index fetch required)
+		var engramRows int64
+		for _, rows := range configInt64Slice(tc["engram_num_embeddings"]) {
+			engramRows += rows
+		}
+		if engramRows > 0 {
+			engramHD := configInt64Or(tc, "engram_head_dim", 256)
+			engramWeights := engramRows * engramHD // FP8 weights (1 B/elem)
+			engramScales := engramWeights / 32     // UE8M0 block-32 scales
+			g.State.OffloadableTableBytes = engramWeights + engramScales
+			g.State.OffloadableScaleBytes = engramScales
+			g.State.OffloadableToDisk = true
+			g.State.OffloadableTableLabel = "Engram (disk weights + RAM scales)"
+			g.Notes = append(g.Notes, fmt.Sprintf("Engram from config: %.2f GiB weights + %.2f GiB scales", gib(engramWeights), gib(engramScales)))
+		}
+		return g
+	}
+
+	// 2. GLM-5.3-Flash / GLM-5.3 (MLA + DSA Indexer + optional KDA Linear Attention)
+	kvLora := configIntOr(tc, "kv_lora_rank", 0)
+	if modelType == "glm5_next_text" || modelType == "glm_moe_dsa" || (kvLora > 0 && hasKey(tc, "index_head_dim")) {
+		qkRope := configIntOr(tc, "qk_rope_head_dim", 0)
+		indexHD := configIntOr(tc, "index_head_dim", 128)
+		layerTypes := configStringSlice(tc["layer_types"])
+		indexerTypes := configStringSlice(tc["indexer_types"])
+		mtpLayers := configIntOr(tc, "num_nextn_predict_layers", 0)
+
+		attnLayers, linLayers := numLayers, 0
+		if len(layerTypes) > 0 {
+			attnLayers, linLayers = 0, 0
+			for _, lt := range layerTypes {
+				if strings.Contains(lt, "linear") {
+					linLayers++
+				} else {
+					attnLayers++
+				}
+			}
+		}
+
+		fullIdxLayers := attnLayers
+		if len(indexerTypes) > 0 {
+			fullIdxLayers = 0
+			for i, it := range indexerTypes {
+				if it == "full" && (len(layerTypes) == 0 || (i < len(layerTypes) && !strings.Contains(layerTypes[i], "linear"))) {
+					fullIdxLayers++
+				}
+			}
+		}
+
+		g.FullKVLayers = attnLayers + mtpLayers
+		g.MTPLayers = mtpLayers
+		g.LinearOrSSMLayers = linLayers
+		g.KVHeadsShardable = false
+		g.Mechanism = "MLA + DSA-Indexer"
+		if linLayers > 0 {
+			g.Mechanism += " + KDA-Linear"
+		}
+
+		g.KVBytesPerTokenBF16TP1 = float64(attnLayers+mtpLayers)*float64(kvLora+qkRope)*2.0 + float64(fullIdxLayers)*float64(indexHD+4)
+		g.KVBytesPerTokenFP8TP1 = float64(attnLayers+mtpLayers)*(float64(kvLora)+float64(kvLora)/32.0+float64(qkRope)*2.0) + float64(fullIdxLayers)*float64(indexHD+4)
+
+		if linLayers > 0 {
+			lHeads := configInt64Or(tc, "linear_num_heads", 64)
+			lHD := configInt64Or(tc, "linear_head_dim", 128)
+			convK := configInt64Or(tc, "linear_conv_kernel_dim", 4)
+			ssmBytes := int64(linLayers) * lHeads * lHD * lHD * 4
+			convBytes := int64(linLayers) * (3 * lHeads * lHD) * max(int64(0), convK-1) * 2
+			g.State.RecurrentStateBytesPerSeqTP1 = ssmBytes + convBytes
+			g.State.RecurrentStateShardable = true
+		}
+		g.Notes = append(g.Notes, fmt.Sprintf("attn=%d+mtp=%d, full_idx=%d, linear=%d", attnLayers, mtpLayers, fullIdxLayers, linLayers))
+		return g
+	}
+
+	// 3. Standard MLA (DeepSeek-V3 / DeepSeek-R1 / DeepSeek-V2)
+	if kvLora > 0 {
+		qkRope := configIntOr(tc, "qk_rope_head_dim", 64)
+		mtpLayers := configIntOr(tc, "num_nextn_predict_layers", 0)
+		g.Mechanism = "MLA"
+		g.KVHeadsShardable = false
+		g.FullKVLayers = numLayers + mtpLayers
+		g.MTPLayers = mtpLayers
+		g.KVBytesPerTokenBF16TP1 = float64(g.FullKVLayers) * float64(kvLora+qkRope) * 2.0
+		g.KVBytesPerTokenFP8TP1 = float64(g.FullKVLayers) * (float64(kvLora) + float64(qkRope)*2.0)
+		g.Notes = append(g.Notes, fmt.Sprintf("MLA latent=%d + rope=%d, layers=%d+mtp=%d", kvLora, qkRope, numLayers, mtpLayers))
+		return g
+	}
+
+	layerTypes := configStringSlice(tc["layer_types"])
+	slidingWindowPattern := configIntOr(tc, "sliding_window_pattern", 0)
+
+	// 4. SWA + Global Hybrid (Gemma-4 / Gemma-3 / Muse Glimmer)
+	if modelType == "gemma4_text" || modelType == "gemma3_text" ||
+		modelType == "muse_glimmer" || modelType == "muse_spark" ||
+		hasSlidingLayerType(layerTypes) || slidingWindowPattern > 1 {
+		var nFull, nSWA int
+		if len(layerTypes) > 0 {
+			for _, lt := range layerTypes {
+				switch {
+				case isFullLayerType(lt):
+					nFull++
+				case isSlidingLayerType(lt):
+					nSWA++
+				}
+			}
+		} else if slidingWindowPattern > 1 {
+			nFull = numLayers / slidingWindowPattern
+			nSWA = numLayers - nFull
+		} else {
+			nFull = numLayers
+		}
+		nShared := configIntOr(tc, "num_kv_shared_layers", 0)
+		mtpLayers := configIntOr(tc, "mtp_num_hidden_layers", configIntOr(tc, "num_nextn_predict_layers", 0))
+		g.FullKVLayers = nFull + mtpLayers
+		g.MTPLayers = mtpLayers
+		g.SWAKVLayers = max(0, nSWA-nShared)
+		g.SlidingWindow = configIntOr(tc, "sliding_window", 1024)
+
+		gKVH := configIntOr(tc, "num_global_key_value_heads", kvHeads)
+		if gKVH <= 0 {
+			gKVH = kvHeads
+		}
+		gHD := configIntOr(tc, "global_head_dim", headDim)
+		if gHD <= 0 {
+			gHD = headDim
+		}
+		kEqV := configBoolOr(tc, "attention_k_eq_v", false)
+		kvMult := 2
+		kvLabel := "K,V"
+		if kEqV {
+			kvMult = 1
+			kvLabel = "K=V"
+		}
+
+		g.Mechanism = fmt.Sprintf("SWA(W=%d) + Global(%s)", g.SlidingWindow, kvLabel)
+		g.NumKeyValueHeads = gKVH
+		g.KVHeadsShardable = true
+		g.KVBytesPerTokenBF16TP1 = float64(g.FullKVLayers*kvMult*gKVH*gHD) * 2.0
+		g.KVBytesPerTokenFP8TP1 = float64(g.FullKVLayers*kvMult*gKVH*gHD) * 1.0
+
+		g.State.SWAKVHeads = kvHeads
+		g.State.SWAHeadsShardable = true
+		g.State.SWABytesPerTokenBF16TP1 = float64(g.SWAKVLayers*2*kvHeads*headDim) * 2.0
+		g.State.SWABytesPerTokenFP8TP1 = float64(g.SWAKVLayers*2*kvHeads*headDim) * 1.0
+		g.Notes = append(g.Notes, fmt.Sprintf("global=%dL (kvh=%d, hd=%d, k_eq_v=%v); swa=%dL (kvh=%d, hd=%d, W=%d)",
+			g.FullKVLayers, gKVH, gHD, kEqV, g.SWAKVLayers, kvHeads, headDim, g.SlidingWindow))
+		return g
+	}
+
+	// 5. Hybrid Gated DeltaNet + Full GQA (+ optional PLE) (Qwen3.5 / Qwen3.6 / Qwen3.8 / Qwen4)
+	if hasLinearLayerType(layerTypes) {
+		var nFull, nLin int
+		for _, lt := range layerTypes {
+			if strings.Contains(lt, "linear") {
+				nLin++
+			} else if isFullLayerType(lt) {
+				nFull++
+			}
+		}
+		mtpLayers := configIntOr(tc, "mtp_num_hidden_layers", configIntOr(tc, "num_nextn_predict_layers", 0))
+		g.FullKVLayers = nFull + mtpLayers
+		g.MTPLayers = mtpLayers
+		g.LinearOrSSMLayers = nLin
+		g.Mechanism = "Gated-DeltaNet + Full-GQA"
+		g.KVHeadsShardable = true
+		g.KVBytesPerTokenBF16TP1 = float64(g.FullKVLayers*2*kvHeads*headDim) * 2.0
+		g.KVBytesPerTokenFP8TP1 = float64(g.FullKVLayers*2*kvHeads*headDim) * 1.0
+
+		lkH := configInt64Or(tc, "linear_num_key_heads", 16)
+		lvH := configInt64Or(tc, "linear_num_value_heads", 32)
+		lkD := configInt64Or(tc, "linear_key_head_dim", 128)
+		lvD := configInt64Or(tc, "linear_value_head_dim", 128)
+		convK := configInt64Or(tc, "linear_conv_kernel_dim", 4)
+		ssmDT := int64(4)
+		if dt := configStringOr(tc, "mamba_ssm_dtype", "float32"); dt != "float32" {
+			ssmDT = 2
+		}
+		ssmBytes := int64(nLin) * lvH * lkD * lvD * ssmDT
+		convDim := lkH*lkD*2 + lvH*lvD
+		convBytes := int64(nLin) * convDim * max(int64(0), convK-1) * 2
+		g.State.RecurrentStateBytesPerSeqTP1 = ssmBytes + convBytes
+		g.State.RecurrentStateShardable = true
+
+		// Optional PLE n-gram table offload from config.json
+		pleLayers := configIntSlice(tc["ple_layer_ids"])
+		ngramVocab := configInt64Or(tc, "ngram_vocab_size_base", 0)
+		pleDim := configInt64Or(tc, "ple_embed_dim", 0)
+		pleDType := configStringOr(tc, "ple_embedding_dtype", "nvfp4")
+		if len(pleLayers) > 0 && ngramVocab > 0 && pleDim > 0 {
+			bpe := 2.0
+			switch {
+			case pleDType == "nvfp4":
+				bpe = 0.5625
+			case strings.Contains(pleDType, "fp8"):
+				bpe = 1.03125
+			}
+			pleBytes := int64(float64(int64(len(pleLayers))*ngramVocab*pleDim) * bpe)
+			g.State.OffloadableTableBytes = pleBytes
+			g.State.OffloadableToDisk = false
+			g.State.OffloadableTableLabel = fmt.Sprintf("PLE n-gram (%s, CPU pinned RAM)", pleDType)
+			g.Mechanism += " + PLE"
+			g.Notes = append(g.Notes, fmt.Sprintf("PLE from config: %.2f GiB (%dL x %d x %d @ %s)", gib(pleBytes), len(pleLayers), ngramVocab, pleDim, pleDType))
+		}
+		g.Notes = append(g.Notes, fmt.Sprintf("full=%d+mtp=%d (kvh=%d, hd=%d); GDN=%dL", nFull, mtpLayers, kvHeads, headDim, nLin))
+		return g
+	}
+
+	// 6. Nemotron-H (Mamba2 + GQA + MoE hybrid via hybrid_override_pattern)
+	if modelType == "nemotron_h" || hasKey(tc, "hybrid_override_pattern") {
+		pat := configStringOr(tc, "hybrid_override_pattern", "")
+		nMamba := strings.Count(pat, "M")
+		nAttn := strings.Count(pat, "*")
+		nMoE := strings.Count(pat, "E")
+		g.FullKVLayers = nAttn
+		g.LinearOrSSMLayers = nMamba
+		g.Mechanism = "Mamba2 + GQA + MoE"
+		g.KVHeadsShardable = true
+		g.KVBytesPerTokenBF16TP1 = float64(nAttn*2*kvHeads*headDim) * 2.0
+		g.KVBytesPerTokenFP8TP1 = float64(nAttn*2*kvHeads*headDim) * 1.0
+
+		mHeads := configInt64Or(tc, "mamba_num_heads", 64)
+		mHD := configInt64Or(tc, "mamba_head_dim", 64)
+		dState := configInt64Or(tc, "ssm_state_size", 128)
+		nGroups := configInt64Or(tc, "n_groups", 8)
+		convK := configInt64Or(tc, "conv_kernel", 4)
+		ssmDT := int64(4)
+		if dt := configStringOr(tc, "mamba_ssm_cache_dtype", "float32"); dt != "float32" {
+			ssmDT = 2
+		}
+		ssmBytes := int64(nMamba) * mHeads * mHD * dState * ssmDT
+		convDim := mHeads*mHD + 2*nGroups*dState
+		convBytes := int64(nMamba) * convDim * max(int64(0), convK-1) * 2
+		g.State.RecurrentStateBytesPerSeqTP1 = ssmBytes + convBytes
+		g.State.RecurrentStateShardable = true
+		g.Notes = append(g.Notes, fmt.Sprintf("pattern: %d Mamba2 + %d Attn + %d MoE", nMamba, nAttn, nMoE))
+		return g
+	}
+
+	// 7. Pure Sliding-Window Attention (e.g., Mistral-7B-v0.1 with sliding_window < max_position_embeddings)
+	if sw := configIntOr(tc, "sliding_window", 0); sw > 0 && (maxPos == 0 || sw < maxPos) {
+		g.Mechanism = fmt.Sprintf("SWA(W=%d) GQA", sw)
+		g.FullKVLayers = 0
+		g.SWAKVLayers = numLayers
+		g.SlidingWindow = sw
+		g.KVHeadsShardable = true
+		g.State.SWAKVHeads = kvHeads
+		g.State.SWAHeadsShardable = true
+		g.State.SWABytesPerTokenBF16TP1 = float64(numLayers*2*kvHeads*headDim) * 2.0
+		g.State.SWABytesPerTokenFP8TP1 = float64(numLayers*2*kvHeads*headDim) * 1.0
+		g.Notes = append(g.Notes, fmt.Sprintf("%dL SWA GQA (q=%d, kv=%d, hd=%d, W=%d)", numLayers, qHeads, kvHeads, headDim, sw))
+		return g
+	}
+
+	// 8. Standard Dense / MoE GQA (Llama, Qwen3, Mistral v0.2+/Small, Mixtral)
+	g.FullKVLayers = numLayers
+	g.KVHeadsShardable = true
+	if numExperts > 0 {
+		g.Mechanism = "MoE + GQA"
+	} else {
+		g.Mechanism = "Dense GQA"
+	}
+	g.KVBytesPerTokenBF16TP1 = float64(numLayers*2*kvHeads*headDim) * 2.0
+	g.KVBytesPerTokenFP8TP1 = float64(numLayers*2*kvHeads*headDim) * 1.0
+	g.Notes = append(g.Notes, fmt.Sprintf("%dL %s (q=%d, kv=%d, hd=%d)", numLayers, g.Mechanism, qHeads, kvHeads, headDim))
+	return g
 }
 
 // LoadCheckpointFacts reads facts from a checkpoint directory. A directory

@@ -17,18 +17,23 @@ const (
 )
 
 type LocalTopology struct {
-	Name              string
-	Host              string
-	Port              int
-	DeviceMemoryBytes int64
-	RepoRoot          string
-	Python            string
-	B12XRoot          string
-	CUDAHome          string
-	CuteDSLArch       string
-	NVRTCLibraryDir   string
-	DevicePools       [][]int
-	Environment       map[string]string
+	Name               string
+	Host               string
+	Port               int
+	DeviceMemoryBytes  int64
+	HostRAMBytes       int64
+	HostRAMFreeBytes   int64
+	CacheDiskPath      string
+	CacheDiskFreeBytes int64
+	UnifiedMemory      bool
+	RepoRoot           string
+	Python             string
+	B12XRoot           string
+	CUDAHome           string
+	CuteDSLArch        string
+	NVRTCLibraryDir    string
+	DevicePools        [][]int
+	Environment        map[string]string
 }
 
 func (t *LocalTopology) MaxDevices() int {
@@ -68,6 +73,11 @@ type SparkRDMATopology struct {
 	Host                  string
 	Port                  int
 	DeviceMemoryBytes     int64
+	HostRAMBytes          int64
+	HostRAMFreeBytes      int64
+	CacheDiskPath         string
+	CacheDiskFreeBytes    int64
+	UnifiedMemory         *bool
 	RepoRoot              string
 	Python                string
 	RuntimeRepoRoot       string
@@ -136,6 +146,50 @@ func (t Topology) DeviceMemoryBytes() int64 {
 		return t.Local.DeviceMemoryBytes
 	}
 	return t.Spark.DeviceMemoryBytes
+}
+
+func (t Topology) HostRAMBytes() int64 {
+	if t.Local != nil {
+		return t.Local.HostRAMBytes
+	}
+	return t.Spark.HostRAMBytes
+}
+
+func (t Topology) HostRAMFreeBytes() int64 {
+	if t.Local != nil {
+		return t.Local.HostRAMFreeBytes
+	}
+	return t.Spark.HostRAMFreeBytes
+}
+
+func (t Topology) CacheDiskPath() string {
+	if t.Local != nil {
+		return t.Local.CacheDiskPath
+	}
+	return t.Spark.CacheDiskPath
+}
+
+func (t Topology) CacheDiskFreeBytes() int64 {
+	if t.Local != nil {
+		return t.Local.CacheDiskFreeBytes
+	}
+	return t.Spark.CacheDiskFreeBytes
+}
+
+// IsUnifiedMemory reports whether GPU and host CPU share one physical memory
+// pool (e.g., DGX Spark GB10 / sm_121a, Apple Silicon, Strix Halo). Host-RAM
+// offload receives zero device-memory credit on unified-memory topologies.
+func (t Topology) IsUnifiedMemory() bool {
+	if t.Spark != nil {
+		if t.Spark.UnifiedMemory != nil {
+			return *t.Spark.UnifiedMemory
+		}
+		return true
+	}
+	if t.Local != nil {
+		return t.Local.UnifiedMemory || t.Local.CuteDSLArch == "sm_121a"
+	}
+	return false
 }
 
 func (t Topology) RepoRoot() string {
@@ -360,6 +414,122 @@ type Requirements struct {
 	Arch []string
 }
 
+// StateGeometry captures per-sequence fixed/windowed state and config-derived
+// offloadable table sizes (recurrent GDN/Mamba2/KDA state, SWA window KV, and
+// PLE/Engram tables) extracted strictly from checkpoint config.json.
+type StateGeometry struct {
+	RecurrentStateBytesPerSeqTP1 int64   `json:"recurrent_state_bytes_per_seq_tp1"`
+	RecurrentStateShardable      bool    `json:"recurrent_state_shardable"`
+	SWABytesPerTokenBF16TP1      float64 `json:"swa_bytes_per_token_bf16_tp1"`
+	SWABytesPerTokenFP8TP1       float64 `json:"swa_bytes_per_token_fp8_tp1"`
+	SWAHeadsShardable            bool    `json:"swa_heads_shardable"`
+	SWAKVHeads                   int     `json:"swa_kv_heads"`
+	OffloadableTableBytes        int64   `json:"offloadable_table_bytes"`
+	OffloadableScaleBytes        int64   `json:"offloadable_scale_bytes"`
+	OffloadableTableLabel        string  `json:"offloadable_table_label,omitempty"`
+	OffloadableToDisk            bool    `json:"offloadable_to_disk"`
+}
+
+// KVGeometry captures checkpoint attention and KV-cache geometry parsed
+// strictly from config.json. Never duplicated into catalog manifests.
+type KVGeometry struct {
+	ModelType              string        `json:"model_type"`
+	Mechanism              string        `json:"mechanism"`
+	NumHiddenLayers        int           `json:"num_hidden_layers"`
+	NumAttentionHeads      int           `json:"num_attention_heads"`
+	NumKeyValueHeads       int           `json:"num_key_value_heads"`
+	HeadDim                int           `json:"head_dim"`
+	HiddenSize             int           `json:"hidden_size"`
+	MaxPositionEmbeddings  int           `json:"max_position_embeddings"`
+	FullKVLayers           int           `json:"full_kv_layers"`
+	MTPLayers              int           `json:"mtp_layers"`
+	SWAKVLayers            int           `json:"swa_kv_layers"`
+	SlidingWindow          int           `json:"sliding_window"`
+	LinearOrSSMLayers      int           `json:"linear_or_ssm_layers"`
+	KVHeadsShardable       bool          `json:"kv_heads_shardable"`
+	KVBytesPerTokenBF16TP1 float64       `json:"kv_bytes_per_token_bf16_tp1"`
+	KVBytesPerTokenFP8TP1  float64       `json:"kv_bytes_per_token_fp8_tp1"`
+	KVBytesPerTokenNative  *float64      `json:"kv_bytes_per_token_native,omitempty"`
+	NativeKVLabel          string        `json:"native_kv_label,omitempty"`
+	NumExperts             int           `json:"num_experts"`
+	HasVision              bool          `json:"has_vision"`
+	State                  StateGeometry `json:"state"`
+	Notes                  []string      `json:"notes,omitempty"`
+}
+
+// ContextEstimate predicts the maximum context length per request at a given
+// concurrent sequence count.
+type ContextEstimate struct {
+	Concurrency      int `json:"concurrency"`
+	MaxContextTokens int `json:"max_context_tokens"`
+	TotalKVTokens    int `json:"total_kv_tokens"`
+}
+
+// DeploymentFitPlan is the advisory pre-download fit and KV capacity estimate
+// for one tensor-parallel deployment candidate.
+type DeploymentFitPlan struct {
+	TPSize                       int               `json:"tensor_parallel"`
+	DCPSize                      int               `json:"decode_context_parallel,omitempty"`
+	Fits                         bool              `json:"fits"`
+	Confidence                   string            `json:"confidence"`
+	EstimateIsAdvisory           bool              `json:"estimate_is_advisory"`
+	KVCacheDType                 string            `json:"kv_cache_dtype"`
+	KVCacheAllocation            string            `json:"kv_cache_allocation"`
+	BlockSize                    int               `json:"block_size"`
+	KVBytesPerTokenPerRank       float64           `json:"kv_bytes_per_token_per_rank"`
+	KVPageBytes                  int64             `json:"kv_page_bytes"`
+	RecurrentStateBytesPerSeq    int64             `json:"recurrent_state_bytes_per_seq_per_rank"`
+	MaxKVTokensTotal             int64             `json:"max_kv_tokens_total"`
+	MaxPositionEmbeddings        int               `json:"max_position_embeddings"`
+	ContextAtConcurrency         []ContextEstimate `json:"context_at_concurrency"`
+	CheckpointWeightBytes        int64             `json:"checkpoint_weight_bytes"`
+	MappedHostWeightBytes        int64             `json:"mapped_host_weight_bytes"`
+	OffloadedDiskWeightBytes     int64             `json:"offloaded_disk_weight_bytes"`
+	ShardedWeightBytesPerRank    int64             `json:"estimated_sharded_weight_bytes_per_rank"`
+	UtilizationLimitBytesPerRank int64             `json:"utilization_limit_bytes_per_rank"`
+	RuntimeReserveBytesPerRank   int64             `json:"runtime_reserve_bytes_per_rank"`
+	ActivationSafetyPadBytes     int64             `json:"activation_safety_pad_bytes_per_rank"`
+	EstimatedSafeKVBytesPerRank  int64             `json:"estimated_safe_kv_bytes_per_rank"`
+	OffloadTier                  string            `json:"offload_tier"`
+	Reasons                      []string          `json:"reasons"`
+	Warnings                     []string          `json:"warnings,omitempty"`
+}
+
+// FitPlan is the pre-download fit, memory, and KV capacity report emitted by
+// `lil plan`.
+type FitPlan struct {
+	Schema                 string              `json:"schema"`
+	Backend                string              `json:"backend"`
+	Model                  string              `json:"model"`
+	Repository             string              `json:"repository"`
+	Revision               string              `json:"revision,omitempty"`
+	Source                 string              `json:"source"`
+	Topology               string              `json:"topology"`
+	TopologyKind           string              `json:"topology_kind"`
+	CuteDSLArch            string              `json:"cute_dsl_arch"`
+	MaxTP                  int                 `json:"max_tp"`
+	DeviceMemoryBytes      int64               `json:"device_memory_bytes"`
+	UnifiedMemory          bool                `json:"unified_memory"`
+	HostRAMBytes           int64               `json:"host_ram_bytes,omitempty"`
+	HostRAMFreeBytes       int64               `json:"host_ram_free_bytes,omitempty"`
+	CacheDiskPath          string              `json:"cache_disk_path,omitempty"`
+	CacheDiskFreeBytes     int64               `json:"cache_disk_free_bytes,omitempty"`
+	DownloadBytes          int64               `json:"download_bytes"`
+	KVGeometry             *KVGeometry         `json:"kv_geometry"`
+	Fits                   bool                `json:"fits"`
+	EstimateIsAdvisory     bool                `json:"estimate_is_advisory"`
+	Confidence             string              `json:"confidence"`
+	RecommendedTP          int                 `json:"recommended_tp,omitempty"`
+	RecommendedRun         string              `json:"recommended_run,omitempty"`
+	KVBytesPerTokenPerRank float64             `json:"kv_bytes_per_token_per_rank"`
+	KVPageBytes            int64               `json:"kv_page_bytes"`
+	MaxKVTokensTotal       int64               `json:"max_kv_tokens_total"`
+	ContextAtConcurrency   []ContextEstimate   `json:"context_at_concurrency"`
+	Reasons                []string            `json:"reasons"`
+	Warnings               []string            `json:"warnings,omitempty"`
+	Deployments            []DeploymentFitPlan `json:"deployments"`
+}
+
 // CheckpointFacts are read from the checkpoint itself: config.json plus the
 // stored weight size. They are never declared by a manifest.
 type CheckpointFacts struct {
@@ -369,6 +539,7 @@ type CheckpointFacts struct {
 	WeightBytes       int64
 	WeightBytesSource string
 	Config            map[string]any
+	KVGeometry        *KVGeometry
 }
 
 type ModelProfile struct {
