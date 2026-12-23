@@ -28,6 +28,11 @@ type localTopologyYAML struct {
 	GPUMemoryUtilization *float64          `yaml:"gpu_memory_utilization,omitempty"`
 	DefaultTP            string            `yaml:"default_tp,omitempty"`
 	DeviceMemoryBytes    int64             `yaml:"device_memory_bytes"`
+	HostRAMBytes         int64             `yaml:"host_ram_bytes,omitempty"`
+	HostRAMFreeBytes     int64             `yaml:"host_ram_free_bytes,omitempty"`
+	CacheDiskPath        string            `yaml:"cache_disk_path,omitempty"`
+	CacheDiskFreeBytes   int64             `yaml:"cache_disk_free_bytes,omitempty"`
+	UnifiedMemory        bool              `yaml:"unified_memory,omitempty"`
 	RepoRoot             string            `yaml:"repo_root"`
 	Python               string            `yaml:"python"`
 	B12XRoot             string            `yaml:"b12x_root"`
@@ -59,6 +64,11 @@ type sparkTopologyYAML struct {
 	GPUMemoryUtilization  *float64          `yaml:"gpu_memory_utilization,omitempty"`
 	DefaultTP             string            `yaml:"default_tp,omitempty"`
 	DeviceMemoryBytes     int64             `yaml:"device_memory_bytes"`
+	HostRAMBytes          int64             `yaml:"host_ram_bytes,omitempty"`
+	HostRAMFreeBytes      int64             `yaml:"host_ram_free_bytes,omitempty"`
+	CacheDiskPath         string            `yaml:"cache_disk_path,omitempty"`
+	CacheDiskFreeBytes    int64             `yaml:"cache_disk_free_bytes,omitempty"`
+	UnifiedMemory         *bool             `yaml:"unified_memory,omitempty"`
 	RepoRoot              string            `yaml:"repo_root"`
 	Python                string            `yaml:"python"`
 	RuntimeRepoRoot       string            `yaml:"runtime_repo_root"`
@@ -246,6 +256,11 @@ func MarshalTopology(topology Topology) ([]byte, error) {
 			GPUMemoryUtilization: &utilization,
 			DefaultTP:            defaultTP,
 			DeviceMemoryBytes:    local.DeviceMemoryBytes,
+			HostRAMBytes:         local.HostRAMBytes,
+			HostRAMFreeBytes:     local.HostRAMFreeBytes,
+			CacheDiskPath:        local.CacheDiskPath,
+			CacheDiskFreeBytes:   local.CacheDiskFreeBytes,
+			UnifiedMemory:        local.UnifiedMemory,
 			RepoRoot:             local.RepoRoot,
 			Python:               local.Python,
 			B12XRoot:             local.B12XRoot,
@@ -282,6 +297,11 @@ func MarshalTopology(topology Topology) ([]byte, error) {
 			GPUMemoryUtilization:  &utilization,
 			DefaultTP:             defaultTP,
 			DeviceMemoryBytes:     spark.DeviceMemoryBytes,
+			HostRAMBytes:          spark.HostRAMBytes,
+			HostRAMFreeBytes:      spark.HostRAMFreeBytes,
+			CacheDiskPath:         spark.CacheDiskPath,
+			CacheDiskFreeBytes:    spark.CacheDiskFreeBytes,
+			UnifiedMemory:         spark.UnifiedMemory,
 			RepoRoot:              spark.RepoRoot,
 			Python:                spark.Python,
 			RuntimeRepoRoot:       spark.RuntimeRepoRoot,
@@ -367,6 +387,13 @@ func loadLocalTopology(data []byte, label, baseDir string) (Topology, error) {
 	if raw.DeviceMemoryBytes <= 0 {
 		return Topology{}, fmt.Errorf("%s.device_memory_bytes must be positive", label)
 	}
+	if raw.HostRAMBytes < 0 || raw.HostRAMFreeBytes < 0 || raw.CacheDiskFreeBytes < 0 {
+		return Topology{}, fmt.Errorf("%s host RAM and cache disk capacities must be non-negative", label)
+	}
+	cacheDiskPath, err := optionalAbsolutePath(raw.CacheDiskPath, label+".cache_disk_path")
+	if err != nil {
+		return Topology{}, err
+	}
 	utilization, err := resolveGPUMemoryUtilization(raw.GPUMemoryUtilization, label)
 	if err != nil {
 		return Topology{}, err
@@ -422,8 +449,13 @@ func loadLocalTopology(data []byte, label, baseDir string) (Topology, error) {
 		Kind: "local", GPUMemoryUtilization: utilization, DefaultTP: defaultTP,
 		Local: &LocalTopology{
 			Name: raw.Name, Host: raw.Host, Port: raw.Port,
-			DeviceMemoryBytes: raw.DeviceMemoryBytes,
-			RepoRoot:          repoRoot, Python: python, B12XRoot: b12xRoot,
+			DeviceMemoryBytes:  raw.DeviceMemoryBytes,
+			HostRAMBytes:       raw.HostRAMBytes,
+			HostRAMFreeBytes:   raw.HostRAMFreeBytes,
+			CacheDiskPath:      cacheDiskPath,
+			CacheDiskFreeBytes: raw.CacheDiskFreeBytes,
+			UnifiedMemory:      raw.UnifiedMemory,
+			RepoRoot:           repoRoot, Python: python, B12XRoot: b12xRoot,
 			CUDAHome: cudaHome, CuteDSLArch: raw.CuteDSLArch, NVRTCLibraryDir: nvrtc,
 			DevicePools: raw.DevicePools, Environment: raw.Environment,
 		},
@@ -449,6 +481,13 @@ func loadSparkTopology(data []byte, label, baseDir string) (Topology, error) {
 	}
 	if raw.DeviceMemoryBytes <= 0 {
 		return Topology{}, fmt.Errorf("%s.device_memory_bytes must be positive", label)
+	}
+	if raw.HostRAMBytes < 0 || raw.HostRAMFreeBytes < 0 || raw.CacheDiskFreeBytes < 0 {
+		return Topology{}, fmt.Errorf("%s host RAM and cache disk capacities must be non-negative", label)
+	}
+	cacheDiskPath, err := optionalAbsolutePath(raw.CacheDiskPath, label+".cache_disk_path")
+	if err != nil {
+		return Topology{}, err
 	}
 	utilization, err := resolveGPUMemoryUtilization(raw.GPUMemoryUtilization, label)
 	if err != nil {
@@ -564,8 +603,13 @@ func loadSparkTopology(data []byte, label, baseDir string) (Topology, error) {
 		Kind: "spark_rdma", GPUMemoryUtilization: utilization, DefaultTP: defaultTP,
 		Spark: &SparkRDMATopology{
 			Name: raw.Name, Host: raw.Host, Port: raw.Port,
-			DeviceMemoryBytes: raw.DeviceMemoryBytes,
-			RepoRoot:          repoRoot, Python: python,
+			DeviceMemoryBytes:  raw.DeviceMemoryBytes,
+			HostRAMBytes:       raw.HostRAMBytes,
+			HostRAMFreeBytes:   raw.HostRAMFreeBytes,
+			CacheDiskPath:      cacheDiskPath,
+			CacheDiskFreeBytes: raw.CacheDiskFreeBytes,
+			UnifiedMemory:      raw.UnifiedMemory,
+			RepoRoot:           repoRoot, Python: python,
 			RuntimeRepoRoot: runtimeRepo, RuntimePython: runtimePython,
 			VLLMBin: vllmBin, B12XRoot: b12xRoot, RuntimeB12XRoot: runtimeB12X,
 			Nodes: nodes, MasterPort: raw.MasterPort, Image: raw.Image,

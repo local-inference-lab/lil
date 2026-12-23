@@ -263,7 +263,7 @@ func (client *Client) ResolveAt(ctx context.Context, id, revision string) (Repos
 	if err := json.NewDecoder(response.Body).Decode(&repository); err != nil {
 		return Repository{}, fmt.Errorf("cannot decode Hugging Face repository %s: %w", id, err)
 	}
-	if repository.ID != id || !revisionPattern.MatchString(repository.Revision) {
+	if !strings.EqualFold(repository.ID, id) || !repositoryIDPattern.MatchString(repository.ID) || !revisionPattern.MatchString(repository.Revision) {
 		return Repository{}, fmt.Errorf("Hugging Face returned invalid metadata for %s", id)
 	}
 	if revision != "" && repository.Revision != revision {

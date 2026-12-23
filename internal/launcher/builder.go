@@ -1095,11 +1095,678 @@ func sameArchitectures(left, right []string) bool {
 }
 
 func factsMetadata(facts *CheckpointFacts) map[string]any {
-	return map[string]any{
+	metadata := map[string]any{
 		"source": facts.Source, "architectures": facts.Architectures,
 		"attention_heads": facts.AttentionHeads, "weight_bytes": facts.WeightBytes,
 		"weight_bytes_source": facts.WeightBytesSource,
 	}
+	if facts.KVGeometry != nil {
+		metadata["kv_geometry"] = facts.KVGeometry
+	}
+	return metadata
+}
+
+// ParseByteSize parses an integer byte string or a value with a binary/SI
+// suffix (K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB).
+func ParseByteSize(raw string) (int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, fmt.Errorf("byte size must not be empty")
+	}
+	if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if n < 0 {
+			return 0, fmt.Errorf("byte size must be non-negative: %q", raw)
+		}
+		return n, nil
+	}
+	upper := strings.ToUpper(trimmed)
+	suffixes := []struct {
+		suffix string
+		scale  float64
+	}{
+		{"TIB", float64(int64(1) << 40)},
+		{"TB", float64(int64(1) << 40)},
+		{"T", float64(int64(1) << 40)},
+		{"GIB", float64(int64(1) << 30)},
+		{"GB", float64(int64(1) << 30)},
+		{"G", float64(int64(1) << 30)},
+		{"MIB", float64(int64(1) << 20)},
+		{"MB", float64(int64(1) << 20)},
+		{"M", float64(int64(1) << 20)},
+		{"KIB", float64(int64(1) << 10)},
+		{"KB", float64(int64(1) << 10)},
+		{"K", float64(int64(1) << 10)},
+		{"B", 1},
+	}
+	for _, entry := range suffixes {
+		if strings.HasSuffix(upper, entry.suffix) {
+			numStr := strings.TrimSpace(upper[:len(upper)-len(entry.suffix)])
+			value, err := strconv.ParseFloat(numStr, 64)
+			if err != nil || value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+				return 0, fmt.Errorf("invalid byte size %q", raw)
+			}
+			return int64(math.Round(value * entry.scale)), nil
+		}
+	}
+	return 0, fmt.Errorf("invalid byte size %q", raw)
+}
+
+func isBF16OrFP16DType(dtype string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(dtype))
+	switch normalized {
+	case "bf16", "bfloat16", "fp16", "float16", "half":
+		return true
+	default:
+		return false
+	}
+}
+
+func effectiveKVDType(g *KVGeometry, requested string) string {
+	normalized := strings.ToLower(strings.TrimSpace(requested))
+	if normalized == "" {
+		if g != nil && g.KVBytesPerTokenNative != nil {
+			return "auto"
+		}
+		return defaultKVCacheDType
+	}
+	return normalized
+}
+
+// KVBytesPerTokenPerRank computes the per-rank KV cache footprint per token
+// for the given geometry, tensor-parallel size, decode-context-parallel size,
+// and KV cache dtype.
+func KVBytesPerTokenPerRank(g *KVGeometry, tp, dcp int, kvDType string) float64 {
+	if g == nil || tp <= 0 {
+		return 0
+	}
+	if dcp <= 0 {
+		dcp = 1
+	}
+	dtype := effectiveKVDType(g, kvDType)
+
+	// Pure-SWA models (e.g. Mistral-7B-v0.1 with full_kv_layers==0) store KV in
+	// their sliding-window layers.
+	if g.FullKVLayers == 0 && g.SWAKVLayers > 0 {
+		return swaBytesPerTokenPerRank(g, tp, dtype)
+	}
+
+	var base float64
+	switch {
+	case (dtype == "native" || dtype == "auto") && g.KVBytesPerTokenNative != nil:
+		base = *g.KVBytesPerTokenNative
+	case dtype == "auto" || isBF16OrFP16DType(dtype):
+		base = g.KVBytesPerTokenBF16TP1
+	default:
+		base = g.KVBytesPerTokenFP8TP1
+	}
+
+	if !g.KVHeadsShardable || g.NumKeyValueHeads <= 1 {
+		// MLA / MQA latents replicate across TP ranks and split across DCP ranks.
+		return base / float64(dcp)
+	}
+	effShard := min(tp, g.NumKeyValueHeads)
+	return base / float64(effShard)
+}
+
+func swaBytesPerTokenPerRank(g *KVGeometry, tp int, kvDType string) float64 {
+	if g == nil || tp <= 0 || g.SWAKVLayers <= 0 || g.SlidingWindow <= 0 {
+		return 0
+	}
+	dtype := effectiveKVDType(g, kvDType)
+	var base float64
+	if dtype == "auto" || isBF16OrFP16DType(dtype) {
+		base = g.State.SWABytesPerTokenBF16TP1
+	} else {
+		base = g.State.SWABytesPerTokenFP8TP1
+	}
+	if base <= 0 {
+		return 0
+	}
+	if !g.State.SWAHeadsShardable {
+		return base
+	}
+	kvHeads := g.State.SWAKVHeads
+	if kvHeads <= 0 {
+		kvHeads = g.NumKeyValueHeads
+	}
+	effShard := tp
+	if kvHeads > 0 {
+		effShard = min(tp, kvHeads)
+	}
+	return base / float64(max(1, effShard))
+}
+
+func swaStatePerSeqPerRank(g *KVGeometry, tp, ctx int, kvDType string) float64 {
+	if g == nil || g.SWAKVLayers <= 0 || g.SlidingWindow <= 0 || ctx <= 0 {
+		return 0
+	}
+	bpt := swaBytesPerTokenPerRank(g, tp, kvDType)
+	return bpt * float64(min(ctx, g.SlidingWindow))
+}
+
+func recurrentStatePerSeqPerRank(g *KVGeometry, tp int) int64 {
+	if g == nil || g.State.RecurrentStateBytesPerSeqTP1 <= 0 || tp <= 0 {
+		return 0
+	}
+	if !g.State.RecurrentStateShardable {
+		return g.State.RecurrentStateBytesPerSeqTP1
+	}
+	return (g.State.RecurrentStateBytesPerSeqTP1 + int64(tp) - 1) / int64(tp)
+}
+
+func scaledRuntimeReserveBytes(deviceBytes int64) int64 {
+	const gibBytes = int64(1) << 30
+	minReserve := int64(2.5 * float64(gibBytes))
+	scaled := int64(math.Ceil(float64(deviceBytes) * 0.095))
+	graphPad := gibBytes / 2
+	return max(minReserve, scaled) + graphPad
+}
+
+// activationSafetyPadBytes adds a conservative architecture-aware static safety
+// pad for multimodal encoders, large (>64-expert) MoE models, and MTP/CUDA-graph
+// capture when kv_cache_memory_bytes is auto.
+func activationSafetyPadBytes(g *KVGeometry, deviceBytes int64, explicitKV bool) int64 {
+	if g == nil || explicitKV {
+		return 0
+	}
+	const gibBytes = int64(1) << 30
+	var pad int64
+	if g.NumExperts > 64 {
+		pad += min(3*gibBytes, int64(math.Ceil(float64(deviceBytes)*0.035)))
+	}
+	if g.HasVision {
+		if g.NumExperts > 0 {
+			pad += min(2*gibBytes, int64(math.Ceil(float64(deviceBytes)*0.02)))
+		} else {
+			pad += min(gibBytes, int64(math.Ceil(float64(deviceBytes)*0.01)))
+		}
+	}
+	if g.MTPLayers > 0 && g.NumExperts > 64 {
+		pad += min(gibBytes, int64(math.Ceil(float64(deviceBytes)*0.01)))
+	}
+	return pad
+}
+
+func planBlockSize(profile ModelProfile, facts *CheckpointFacts, spec speculation) int {
+	if resolved := resolveCacheBlockSize(profile, facts, spec); resolved != nil && *resolved > 0 {
+		return *resolved
+	}
+	if facts != nil && facts.Config != nil {
+		if _, ok := jsonInteger(modelConfig(facts.Config)["kv_lora_rank"]); ok {
+			return 64
+		}
+	}
+	return 16
+}
+
+func resolveMaxModelLenCap(g *KVGeometry, capacity Capacity) int {
+	capLen := 0
+	if g != nil && g.MaxPositionEmbeddings > 0 {
+		capLen = g.MaxPositionEmbeddings
+	}
+	if capacity.MaxModelLen != "" && !strings.EqualFold(capacity.MaxModelLen, "auto") {
+		if parsed, err := strconv.Atoi(capacity.MaxModelLen); err == nil && parsed > 0 {
+			if capLen == 0 || parsed < capLen {
+				capLen = parsed
+			}
+		}
+	}
+	return capLen
+}
+
+var planConcurrencies = []int{1, 4, 8}
+
+func evaluateDeploymentFit(
+	profile ModelProfile,
+	facts *CheckpointFacts,
+	geom *KVGeometry,
+	topology Topology,
+	options LaunchOptions,
+	checkpointPath *string,
+	tpSize int,
+) (DeploymentFitPlan, error) {
+	dcpSize := options.DCPSize
+	if dcpSize <= 0 {
+		dcpSize = 1
+	}
+	plan := DeploymentFitPlan{
+		TPSize:                tpSize,
+		DCPSize:               dcpSize,
+		Confidence:            "advisory_vllm",
+		EstimateIsAdvisory:    true,
+		CheckpointWeightBytes: facts.WeightBytes,
+		MaxPositionEmbeddings: geom.MaxPositionEmbeddings,
+		Reasons:               []string{},
+		ContextAtConcurrency:  make([]ContextEstimate, 0, len(planConcurrencies)),
+	}
+
+	if len(profile.Requires.Arch) > 0 && !contains(profile.Requires.Arch, topology.CuteDSLArch()) {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf(
+			"model %q requires %s; topology %q is %s",
+			profile.Name, strings.Join(profile.Requires.Arch, " or "), topology.Name(), topology.CuteDSLArch(),
+		))
+	}
+	if tpSize > topology.MaxTPSize() {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf(
+			"TP=%d exceeds topology %q max TP=%d", tpSize, topology.Name(), topology.MaxTPSize(),
+		))
+	}
+	if facts.AttentionHeads > 0 && facts.AttentionHeads%tpSize != 0 {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf(
+			"checkpoint has %d attention heads, not divisible by TP=%d", facts.AttentionHeads, tpSize,
+		))
+	}
+
+	// Resolve speculation for settings/block-size matching without failing when
+	// planning standalone models with no speculator.
+	modelSource := profile.Model
+	if checkpointPath != nil {
+		modelSource = *checkpointPath
+	}
+	spec, err := speculativeConfig(profile, facts, modelSource, tpSize, options)
+	if err != nil {
+		if options.Speculator != nil || options.SpeculativeTokens != nil {
+			return DeploymentFitPlan{}, err
+		}
+		spec = speculation{Method: "none"}
+	}
+	settings, _, err := resolveLaunchSettings(profile, topology, tpSize, spec.Effective())
+	if err != nil {
+		return DeploymentFitPlan{}, err
+	}
+	capacity := resolveCapacity(settings, topology, options)
+
+	kvDType := profile.Cache.KVCacheDType
+	if options.KVCacheDType != nil {
+		kvDType = *options.KVCacheDType
+	}
+	kvDType = effectiveKVDType(geom, kvDType)
+	plan.KVCacheDType = kvDType
+	plan.BlockSize = planBlockSize(profile, facts, spec)
+
+	kvBPT := KVBytesPerTokenPerRank(geom, tpSize, dcpSize, kvDType)
+	plan.KVBytesPerTokenPerRank = math.Round(kvBPT*10) / 10
+	if kvBPT > 0 {
+		plan.KVPageBytes = int64(math.Round(kvBPT * float64(plan.BlockSize)))
+	}
+	recPerSeq := recurrentStatePerSeqPerRank(geom, tpSize)
+	plan.RecurrentStateBytesPerSeq = recPerSeq
+
+	// Weight & offload accounting.
+	weightBytes := facts.WeightBytes
+	var mappedHostBytes, diskOffloadBytes int64
+	unified := topology.IsUnifiedMemory()
+
+	if geom.State.OffloadableTableBytes > 0 {
+		if geom.State.OffloadableToDisk {
+			tableInRAM := profile.Engram != nil && strings.EqualFold(profile.Engram.TableMemory, "ram")
+			scalesOnDisk := profile.Engram != nil && profile.Engram.DiskResidentScales
+			if tableInRAM {
+				if unified {
+					plan.Warnings = append(plan.Warnings, "unified memory: host-RAM table offload does not free device memory (shared pool)")
+				} else if topology.HostRAMBytes() > 0 && float64(geom.State.OffloadableTableBytes) > float64(topology.HostRAMBytes())*0.70 {
+					plan.Reasons = append(plan.Reasons, fmt.Sprintf(
+						"RAM table offload %.1f GiB exceeds 70%% of host RAM (%.1f GiB)",
+						gib(geom.State.OffloadableTableBytes), gib(topology.HostRAMBytes()),
+					))
+				} else {
+					mappedHostBytes = geom.State.OffloadableTableBytes
+				}
+			} else {
+				diskWeights := max(int64(0), geom.State.OffloadableTableBytes-geom.State.OffloadableScaleBytes)
+				if scalesOnDisk {
+					diskOffloadBytes = geom.State.OffloadableTableBytes
+				} else {
+					diskOffloadBytes = diskWeights
+					if geom.State.OffloadableScaleBytes > 0 {
+						if unified {
+							plan.Warnings = append(plan.Warnings, "unified memory: host-RAM table scales consume shared memory pool (zero offload credit)")
+						} else if topology.HostRAMBytes() > 0 && float64(geom.State.OffloadableScaleBytes) > float64(topology.HostRAMBytes())*0.70 {
+							plan.Reasons = append(plan.Reasons, fmt.Sprintf(
+								"host-RAM table scales %.1f GiB exceed 70%% of host RAM (%.1f GiB)",
+								gib(geom.State.OffloadableScaleBytes), gib(topology.HostRAMBytes()),
+							))
+						} else {
+							mappedHostBytes = geom.State.OffloadableScaleBytes
+						}
+					}
+				}
+			}
+		} else {
+			pleEnabled := false
+			if options.PLECPUOffload != nil {
+				pleEnabled = *options.PLECPUOffload
+			} else if envVal, ok := settings.Environment["VLLM_PLE_CPU_OFFLOAD"]; ok {
+				pleEnabled = envVal == "1"
+			} else {
+				// Standalone HF models without a manifest default to enabling PLE CPU offload on discrete hosts.
+				pleEnabled = !unified
+			}
+			if pleEnabled {
+				pleBytes := geom.State.OffloadableTableBytes
+				if checkpointPath != nil {
+					if info, infoErr := CheckpointMemoryInfo(*checkpointPath, true); infoErr == nil && info != nil && info.MappedHostBytes > 0 {
+						weightBytes = info.TotalBytes
+						pleBytes = info.MappedHostBytes
+					}
+				}
+				if unified {
+					// Zero host-RAM offload credit on unified memory (Spark GB10 / Apple Silicon / Strix Halo).
+					mappedHostBytes = 0
+					plan.Warnings = append(plan.Warnings, "unified memory: PLE CPU offload consumes shared memory pool (zero offload credit)")
+				} else if topology.HostRAMBytes() > 0 && float64(pleBytes) > float64(topology.HostRAMBytes())*0.70 {
+					plan.Reasons = append(plan.Reasons, fmt.Sprintf(
+						"PLE host offload %.1f GiB exceeds 70%% of host RAM (%.1f GiB)",
+						gib(pleBytes), gib(topology.HostRAMBytes()),
+					))
+				} else {
+					mappedHostBytes = pleBytes
+					if topology.HostRAMBytes() == 0 {
+						plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+							"host RAM capacity unknown in topology; verify host can hold %.1f GiB mapped-host weights",
+							gib(pleBytes),
+						))
+					}
+				}
+			}
+		}
+	}
+
+	plan.CheckpointWeightBytes = weightBytes
+	plan.MappedHostWeightBytes = mappedHostBytes
+	plan.OffloadedDiskWeightBytes = diskOffloadBytes
+	switch {
+	case diskOffloadBytes > 0 && mappedHostBytes > 0:
+		plan.OffloadTier = "disk-offload+mapped-host"
+	case diskOffloadBytes > 0:
+		plan.OffloadTier = "disk-offload"
+	case mappedHostBytes > 0:
+		plan.OffloadTier = "mapped-host"
+	default:
+		plan.OffloadTier = "resident"
+	}
+
+	deviceWeightTotal := max(int64(0), weightBytes-diskOffloadBytes-mappedHostBytes)
+	shardedWeights := (deviceWeightTotal + int64(tpSize) - 1) / int64(tpSize)
+	plan.ShardedWeightBytesPerRank = shardedWeights
+
+	deviceBytes := topology.DeviceMemoryBytes()
+	utilization := topology.MemoryUtilization()
+	if capacity.GPUMemoryUtilization != nil {
+		utilization = *capacity.GPUMemoryUtilization
+	}
+	allocatable := int64(math.Floor(float64(deviceBytes) * utilization))
+	baseReserve := scaledRuntimeReserveBytes(deviceBytes)
+
+	explicitKV := false
+	var explicitKVBytes int64
+	if capacity.KVCacheMemoryBytes != nil && !strings.EqualFold(*capacity.KVCacheMemoryBytes, "auto") {
+		parsed, parseErr := ParseByteSize(*capacity.KVCacheMemoryBytes)
+		if parseErr != nil {
+			return DeploymentFitPlan{}, fmt.Errorf("invalid kv_cache_memory_bytes %q: %w", *capacity.KVCacheMemoryBytes, parseErr)
+		}
+		explicitKV = true
+		explicitKVBytes = parsed
+		plan.KVCacheAllocation = "explicit"
+	} else {
+		plan.KVCacheAllocation = "vllm_runtime_profile"
+	}
+
+	safetyPad := activationSafetyPadBytes(geom, deviceBytes, explicitKV)
+	plan.UtilizationLimitBytesPerRank = allocatable
+	plan.RuntimeReserveBytesPerRank = baseReserve
+	plan.ActivationSafetyPadBytes = safetyPad
+
+	rawSafeKV := allocatable - shardedWeights - baseReserve - safetyPad
+	effectiveKV := max(int64(0), rawSafeKV)
+	if explicitKV {
+		if rawSafeKV <= 0 {
+			effectiveKV = 0
+		} else if explicitKVBytes > rawSafeKV {
+			plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+				"explicit kv_cache_memory_bytes (%.2f GiB) exceeds estimated headroom (%.2f GiB); clamped",
+				gib(explicitKVBytes), gib(rawSafeKV),
+			))
+			effectiveKV = rawSafeKV
+		} else {
+			effectiveKV = explicitKVBytes
+		}
+	}
+	plan.EstimatedSafeKVBytesPerRank = effectiveKV
+
+	if rawSafeKV <= 0 {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf(
+			"sharded weights %.2f GiB + reserve %.2f GiB exceed allocatable %.2f GiB",
+			gib(shardedWeights), gib(baseReserve+safetyPad), gib(allocatable),
+		))
+	}
+
+	if effectiveKV > 0 && plan.KVPageBytes > 0 {
+		pages := effectiveKV / plan.KVPageBytes
+		plan.MaxKVTokensTotal = pages * int64(plan.BlockSize)
+	}
+
+	maxModelCap := resolveMaxModelLenCap(geom, capacity)
+	for _, concurrency := range planConcurrencies {
+		maxCtx := 0
+		if effectiveKV > 0 && len(plan.Reasons) == 0 {
+			swaCap := swaStatePerSeqPerRank(geom, tpSize, geom.SlidingWindow, kvDType)
+			fixedPerSeq := float64(recPerSeq) + swaCap
+			if geom.FullKVLayers == 0 && geom.SWAKVLayers > 0 {
+				// Pure sliding-window attention: KV per sequence caps at SlidingWindow tokens.
+				if float64(effectiveKV) >= float64(concurrency)*fixedPerSeq {
+					if maxModelCap > 0 {
+						maxCtx = maxModelCap
+					} else {
+						maxCtx = geom.SlidingWindow
+					}
+				} else if swaBPT := swaBytesPerTokenPerRank(geom, tpSize, kvDType); swaBPT > 0 {
+					avail := float64(effectiveKV) - float64(concurrency)*float64(recPerSeq)
+					if avail > 0 {
+						maxCtx = int(math.Floor(avail / (float64(concurrency) * swaBPT)))
+					}
+				}
+			} else {
+				availForPaged := float64(effectiveKV) - float64(concurrency)*fixedPerSeq
+				if availForPaged <= 0 {
+					if geom.SlidingWindow > 0 {
+						avail := float64(effectiveKV) - float64(concurrency)*float64(recPerSeq)
+						swaBPT := swaBytesPerTokenPerRank(geom, tpSize, kvDType)
+						denom := float64(concurrency) * (kvBPT + swaBPT)
+						if avail > 0 && denom > 0 {
+							maxCtx = int(math.Floor(avail / denom))
+						}
+					}
+				} else if kvBPT <= 0 {
+					maxCtx = maxModelCap
+				} else {
+					maxCtx = int(math.Floor(availForPaged / (float64(concurrency) * kvBPT)))
+				}
+			}
+			if maxModelCap > 0 && maxCtx > maxModelCap {
+				maxCtx = maxModelCap
+			}
+			if maxCtx < 0 {
+				maxCtx = 0
+			}
+		}
+		totalKV := maxCtx * concurrency
+		if plan.MaxKVTokensTotal > 0 && int64(totalKV) > plan.MaxKVTokensTotal && geom.FullKVLayers > 0 {
+			totalKV = int(plan.MaxKVTokensTotal)
+		}
+		plan.ContextAtConcurrency = append(plan.ContextAtConcurrency, ContextEstimate{
+			Concurrency:      concurrency,
+			MaxContextTokens: maxCtx,
+			TotalKVTokens:    totalKV,
+		})
+	}
+
+	minContextFloor := 2048
+	if maxModelCap > 0 && maxModelCap < minContextFloor {
+		minContextFloor = maxModelCap
+	}
+	c1Context := 0
+	if len(plan.ContextAtConcurrency) > 0 {
+		c1Context = plan.ContextAtConcurrency[0].MaxContextTokens
+	}
+	if len(plan.Reasons) == 0 {
+		if c1Context < minContextFloor {
+			plan.Reasons = append(plan.Reasons, fmt.Sprintf(
+				"estimated C=1 context %d tokens is below minimum usable floor %d", c1Context, minContextFloor,
+			))
+		} else {
+			plan.Fits = true
+		}
+	}
+
+	return plan, nil
+}
+
+// PlanFit computes a read-only, pre-download advisory fit and KV-capacity plan
+// across supported tensor-parallel sizes without running host runtime checks or
+// downloading model weights.
+func PlanFit(profile ModelProfile, topology Topology, options LaunchOptions) (FitPlan, error) {
+	if options.DCPSize == 0 {
+		options.DCPSize = 1
+	}
+	if options.AdaptiveWindow == 0 {
+		options.AdaptiveWindow = 32
+	}
+	if options.B12XPolicyMode == "" {
+		options.B12XPolicyMode = "auto"
+	}
+	if err := validateOptions(options); err != nil {
+		return FitPlan{}, err
+	}
+	if options.TPSize != nil && *options.TPSize <= 0 {
+		return FitPlan{}, fmt.Errorf("tensor parallel size must be positive")
+	}
+	if profile.Facts == nil {
+		return FitPlan{}, fmt.Errorf("model %q has no checkpoint facts; config.json was not resolved", profile.Name)
+	}
+
+	facts := profile.Facts
+	var checkpointPath *string
+	if options.ModelPath != nil {
+		resolved := resolveExistingPath(*options.ModelPath)
+		checkpointPath = &resolved
+		local, err := LoadCheckpointFacts(resolved)
+		if err != nil {
+			return FitPlan{}, err
+		}
+		facts = local
+	}
+	geom := facts.KVGeometry
+	if geom == nil {
+		geom = ExtractKVGeometry(facts.Config)
+	}
+	if geom == nil {
+		geom = &KVGeometry{
+			NumAttentionHeads: facts.AttentionHeads,
+			NumKeyValueHeads:  facts.AttentionHeads,
+			KVHeadsShardable:  true,
+			Mechanism:         "unknown",
+		}
+	}
+
+	downloadBytes := facts.WeightBytes
+	if checkpointPath != nil {
+		downloadBytes = 0
+	}
+
+	result := FitPlan{
+		Schema:             "fit/v1",
+		Backend:            "vllm-lil",
+		Model:              profile.Name,
+		Repository:         profile.Model,
+		Revision:           profile.Revision,
+		Source:             facts.Source,
+		Topology:           topology.Name(),
+		TopologyKind:       topology.Kind,
+		CuteDSLArch:        topology.CuteDSLArch(),
+		MaxTP:              topology.MaxTPSize(),
+		DeviceMemoryBytes:  topology.DeviceMemoryBytes(),
+		UnifiedMemory:      topology.IsUnifiedMemory(),
+		HostRAMBytes:       topology.HostRAMBytes(),
+		HostRAMFreeBytes:   topology.HostRAMFreeBytes(),
+		CacheDiskPath:      topology.CacheDiskPath(),
+		CacheDiskFreeBytes: topology.CacheDiskFreeBytes(),
+		DownloadBytes:      downloadBytes,
+		KVGeometry:         geom,
+		EstimateIsAdvisory: true,
+		Confidence:         "advisory_vllm",
+		Reasons:            []string{},
+		Deployments:        []DeploymentFitPlan{},
+	}
+
+	if topology.CacheDiskFreeBytes() > 0 && downloadBytes > topology.CacheDiskFreeBytes() {
+		result.Warnings = append(result.Warnings, fmt.Sprintf(
+			"download size %.1f GiB exceeds free cache disk %.1f GiB at %s",
+			gib(downloadBytes), gib(topology.CacheDiskFreeBytes()), topology.CacheDiskPath(),
+		))
+	}
+
+	var candidateTPs []int
+	if options.TPSize != nil {
+		candidateTPs = []int{*options.TPSize}
+	} else {
+		candidateTPs = SupportedTPSizes(facts, topology)
+	}
+
+	if len(candidateTPs) == 0 {
+		result.Reasons = append(result.Reasons, fmt.Sprintf(
+			"%d attention heads are not divisible by any TP size up to %d",
+			facts.AttentionHeads, topology.MaxTPSize(),
+		))
+		return result, nil
+	}
+
+	for _, tp := range candidateTPs {
+		dep, err := evaluateDeploymentFit(profile, facts, geom, topology, options, checkpointPath, tp)
+		if err != nil {
+			return FitPlan{}, err
+		}
+		result.Deployments = append(result.Deployments, dep)
+	}
+
+	// Choose the recommended deployment (or the largest evaluated candidate when none fits).
+	selectedIndex := len(result.Deployments) - 1
+	if options.TPSize != nil {
+		selectedIndex = 0
+	} else if topology.DefaultTP == DefaultTPAll {
+		found := false
+		for i := len(result.Deployments) - 1; i >= 0; i-- {
+			if result.Deployments[i].Fits {
+				selectedIndex = i
+				found = true
+				break
+			}
+		}
+		if !found {
+			selectedIndex = len(result.Deployments) - 1
+		}
+	} else {
+		for i, dep := range result.Deployments {
+			if dep.Fits {
+				selectedIndex = i
+				break
+			}
+		}
+	}
+
+	selected := result.Deployments[selectedIndex]
+	result.Fits = selected.Fits
+	result.KVBytesPerTokenPerRank = selected.KVBytesPerTokenPerRank
+	result.KVPageBytes = selected.KVPageBytes
+	result.MaxKVTokensTotal = selected.MaxKVTokensTotal
+	result.ContextAtConcurrency = selected.ContextAtConcurrency
+	result.Reasons = append(result.Reasons, selected.Reasons...)
+	result.Warnings = append(result.Warnings, selected.Warnings...)
+	if selected.Fits {
+		result.RecommendedTP = selected.TPSize
+		result.RecommendedRun = fmt.Sprintf("lil run %s --config %s --tp %d", profile.Name, topology.Name(), selected.TPSize)
+	}
+	return result, nil
 }
 
 func BuildLaunchSpec(profile ModelProfile, topology Topology, options LaunchOptions) (LaunchSpec, error) {

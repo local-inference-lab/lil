@@ -312,7 +312,7 @@ func TestResolveFollowsHeadPinsRevisionsAndCachesFiles(t *testing.T) {
 			fmt.Fprint(writer, listing(revision))
 		case "/api/models/lab/lil-catalog/revision/" + testRevision:
 			fmt.Fprint(writer, listing(testRevision))
-		case "/api/models/other/Weights":
+		case "/api/models/other/Weights", "/api/models/other/weights":
 			fmt.Fprintf(writer, `{"id":"other/Weights","sha":"%s","siblings":[{"rfilename":"config.json","size":12},{"rfilename":"model-00001.safetensors","size":1000},{"rfilename":"model-00002.safetensors","size":2000}]}`, testRevision)
 		case "/lab/lil-catalog/resolve/" + testRevision + "/Alpha/lil.yaml":
 			fetches.Add(1)
@@ -363,6 +363,9 @@ func TestResolveFollowsHeadPinsRevisionsAndCachesFiles(t *testing.T) {
 	weights, err := client.ResolveAt(context.Background(), "other/Weights", "")
 	if err != nil || weights.SafetensorsBytes() != 3000 {
 		t.Fatalf("foreign repository: %+v %v", weights, err)
+	}
+	if canonical, err := client.ResolveAt(context.Background(), "other/weights", ""); err != nil || canonical.ID != "other/Weights" {
+		t.Fatalf("case-insensitive repository resolution: %+v %v", canonical, err)
 	}
 	if config, _, err := client.FetchFile(context.Background(), weights, "config.json", ConfigLimit); err != nil || !strings.Contains(string(config), "architectures") {
 		t.Fatalf("config fetch: %q %v", config, err)
